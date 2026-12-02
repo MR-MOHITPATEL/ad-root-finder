@@ -63,6 +63,14 @@ def _cache_get(key: str):
     return None
 
 
+def _cache_get_stale(key: str):
+    """Return expired cache data as a last resort (e.g. when Firestore quota is exhausted)."""
+    hit = _cache.get(key)
+    if hit:
+        return deepcopy(hit[1])
+    return None
+
+
 def _cache_put(key: str, value):
     _cache[key] = (time.monotonic(), value)
     return deepcopy(value)
@@ -183,6 +191,10 @@ def _sb_call(op):
     raise last_err
 
 
+class _QuotaExhausted(Exception):
+    """Raised when Firestore returns 429 so callers can fall back to stale cache."""
+
+
 def _fs_call(op):
     """Same retry-with-backoff wrapper as _sb_call, for Firestore calls."""
     db = _firestore()
@@ -195,7 +207,10 @@ def _fs_call(op):
         try:
             return op(db)
         except Exception as e:  # noqa: BLE001
-            transient = type(e).__name__ in _TRANSIENT_ERRORS or "disconnect" in str(e).lower()
+            err_str = str(e).lower()
+            if "quota" in err_str or "resource_exhausted" in err_str or "resourceexhausted" in type(e).__name__.lower():
+                raise _QuotaExhausted(str(e)) from e
+            transient = type(e).__name__ in _TRANSIENT_ERRORS or "disconnect" in err_str
             if not transient:
                 raise
             last_err = e
@@ -253,7 +268,13 @@ def decisions_load() -> dict:
     if cached is not None:
         return cached
     if _firestore():
-        docs = _fs_call(lambda db: list(db.collection("decisions").stream()))
+        try:
+            docs = _fs_call(lambda db: list(db.collection("decisions").stream()))
+        except _QuotaExhausted:
+            stale = _cache_get_stale("decisions")
+            if stale is not None:
+                return stale
+            return {}
         return _cache_put("decisions", {d.id: (d.to_dict() | {"ad_id": d.id}) for d in docs})
     if _supabase():
         rows = _sb_call(lambda sb: sb.table("decisions").select("*").execute()).data
@@ -357,7 +378,13 @@ def catalogue_load() -> dict:
                 roots = list(db.collection("roots").stream())
             cands = list(db.collection("candidates").stream())
             return roots, cands
-        roots, cands = _fs_call(op)
+        try:
+            roots, cands = _fs_call(op)
+        except _QuotaExhausted:
+            stale = _cache_get_stale("catalogue")
+            if stale is not None:
+                return stale
+            return {"roots": _seed_roots(), "candidates": []}
         return _cache_put("catalogue", {
             "roots": [_root_from_row(d.to_dict() | {"root_id": d.id}) for d in roots],
             "candidates": [{"candidate_name": d.to_dict().get("candidate_name", d.id),
@@ -532,7 +559,13 @@ def ledger_load() -> dict:
     if cached is not None:
         return cached
     if _firestore():
-        docs = _fs_call(lambda db: list(db.collection("ledger").stream()))
+        try:
+            docs = _fs_call(lambda db: list(db.collection("ledger").stream()))
+        except _QuotaExhausted:
+            stale = _cache_get_stale("ledger")
+            if stale is not None:
+                return stale
+            return {}
         return _cache_put("ledger", {d.id: d.to_dict() for d in docs})
     if _supabase():
         rows = _sb_call(lambda sb: sb.table("ledger").select("*").execute()).data
@@ -586,7 +619,13 @@ def matches_all() -> list[dict]:
     if cached is not None:
         return cached
     if _firestore():
-        docs = _fs_call(lambda db: list(db.collection("matches").stream()))
+        try:
+            docs = _fs_call(lambda db: list(db.collection("matches").stream()))
+        except _QuotaExhausted:
+            stale = _cache_get_stale("matches")
+            if stale is not None:
+                return stale
+            return []
         return _cache_put("matches", [_match_from_row(d.to_dict() | {"ad_id": d.id}) for d in docs])
     if _supabase():
         def op(sb):
@@ -623,8 +662,11 @@ def _match_from_row(r: dict) -> dict:
 
 def matches_existing_ids(competitor: str) -> set[str]:
     if _firestore():
-        docs = _fs_call(lambda db: list(
-            db.collection("matches").where("competitor", "==", competitor).stream()))
+        try:
+            docs = _fs_call(lambda db: list(
+                db.collection("matches").where("competitor", "==", competitor).stream()))
+        except _QuotaExhausted:
+            return set()
         return {d.id for d in docs}
     if _supabase():
         rows = _sb_call(lambda sb: sb.table("matches").select("ad_id").eq("competitor", competitor).execute()).data
