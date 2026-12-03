@@ -48,8 +48,32 @@ _CACHE_TTL = 20  # seconds
 # thousands of reads, so hold reads much longer there. Our own writes still
 # invalidate immediately (_cache_clear); only data written by another process
 # (the local scan) shows up after the TTL.
-_CACHE_TTL_FIRESTORE = 300
+_CACHE_TTL_FIRESTORE = 1800  # 30 min — stay well within 50K free reads/day
 _cache: dict[str, tuple[float, object]] = {}
+
+# ── daily read budget ─────────────────────────────────────────────────────
+# Firestore free tier: 50K reads/day. Track reads and stop hitting Firestore
+# when the budget is nearly exhausted; serve stale cache instead.
+_DAILY_READ_BUDGET = 40_000  # leave 10K headroom
+_read_counter: dict[str, int] = {"date": "", "count": 0}
+
+
+def _budget_ok(doc_count_estimate: int = 1) -> bool:
+    """Return True if we can afford this many Firestore document reads today."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    if _read_counter["date"] != today:
+        _read_counter["date"] = today
+        _read_counter["count"] = 0
+    return _read_counter["count"] + doc_count_estimate <= _DAILY_READ_BUDGET
+
+
+def _budget_spend(doc_count: int) -> None:
+    """Record that we consumed this many Firestore reads."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    if _read_counter["date"] != today:
+        _read_counter["date"] = today
+        _read_counter["count"] = 0
+    _read_counter["count"] += doc_count
 
 
 def _ttl() -> int:
@@ -268,6 +292,9 @@ def decisions_load() -> dict:
     if cached is not None:
         return cached
     if _firestore():
+        if not _budget_ok(500):
+            stale = _cache_get_stale("decisions")
+            return stale if stale is not None else {}
         try:
             docs = _fs_call(lambda db: list(db.collection("decisions").stream()))
         except _QuotaExhausted:
@@ -275,6 +302,7 @@ def decisions_load() -> dict:
             if stale is not None:
                 return stale
             return {}
+        _budget_spend(len(docs))
         return _cache_put("decisions", {d.id: (d.to_dict() | {"ad_id": d.id}) for d in docs})
     if _supabase():
         rows = _sb_call(lambda sb: sb.table("decisions").select("*").execute()).data
@@ -370,6 +398,9 @@ def catalogue_load() -> dict:
     if cached is not None:
         return cached
     if _firestore():
+        if not _budget_ok(100):
+            stale = _cache_get_stale("catalogue")
+            return stale if stale is not None else {"roots": _seed_roots(), "candidates": []}
         def op(db):
             roots = list(db.collection("roots").stream())
             if not roots:  # first run — seed
@@ -385,6 +416,7 @@ def catalogue_load() -> dict:
             if stale is not None:
                 return stale
             return {"roots": _seed_roots(), "candidates": []}
+        _budget_spend(len(roots) + len(cands))
         return _cache_put("catalogue", {
             "roots": [_root_from_row(d.to_dict() | {"root_id": d.id}) for d in roots],
             "candidates": [{"candidate_name": d.to_dict().get("candidate_name", d.id),
@@ -559,6 +591,9 @@ def ledger_load() -> dict:
     if cached is not None:
         return cached
     if _firestore():
+        if not _budget_ok(1500):
+            stale = _cache_get_stale("ledger")
+            return stale if stale is not None else {}
         try:
             docs = _fs_call(lambda db: list(db.collection("ledger").stream()))
         except _QuotaExhausted:
@@ -566,6 +601,7 @@ def ledger_load() -> dict:
             if stale is not None:
                 return stale
             return {}
+        _budget_spend(len(docs))
         return _cache_put("ledger", {d.id: d.to_dict() for d in docs})
     if _supabase():
         rows = _sb_call(lambda sb: sb.table("ledger").select("*").execute()).data
@@ -619,6 +655,9 @@ def matches_all() -> list[dict]:
     if cached is not None:
         return cached
     if _firestore():
+        if not _budget_ok(1500):
+            stale = _cache_get_stale("matches")
+            return stale if stale is not None else []
         try:
             docs = _fs_call(lambda db: list(db.collection("matches").stream()))
         except _QuotaExhausted:
@@ -626,6 +665,7 @@ def matches_all() -> list[dict]:
             if stale is not None:
                 return stale
             return []
+        _budget_spend(len(docs))
         return _cache_put("matches", [_match_from_row(d.to_dict() | {"ad_id": d.id}) for d in docs])
     if _supabase():
         def op(sb):
@@ -662,11 +702,14 @@ def _match_from_row(r: dict) -> dict:
 
 def matches_existing_ids(competitor: str) -> set[str]:
     if _firestore():
+        if not _budget_ok(500):
+            return set()
         try:
             docs = _fs_call(lambda db: list(
                 db.collection("matches").where("competitor", "==", competitor).stream()))
         except _QuotaExhausted:
             return set()
+        _budget_spend(len(docs))
         return {d.id for d in docs}
     if _supabase():
         rows = _sb_call(lambda sb: sb.table("matches").select("ad_id").eq("competitor", competitor).execute()).data
