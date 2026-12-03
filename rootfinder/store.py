@@ -103,6 +103,10 @@ def _cache_put(key: str, value):
 def _cache_clear(*keys: str) -> None:
     for k in keys:
         _cache.pop(k, None)
+        if k == "matches":
+            to_drop = [ck for ck in _cache if ck.startswith("matches_")]
+            for ck in to_drop:
+                _cache.pop(ck, None)
 
 
 # ── Firestore client ─────────────────────────────────────────────────────────
@@ -649,6 +653,71 @@ def ledger_save(d: dict) -> None:
 
 
 # ── MATCHES ────────────────────────────────────────────────────────────────
+
+def matches_page(page: int = 1, page_size: int = 100) -> tuple[list[dict], int]:
+    """Return (page_of_non_noise_matches, total_non_noise_count).
+    Firestore: offset-based pagination, only reads page_size + offset docs.
+    Other backends: slice from matches_all()."""
+    if _firestore():
+        # --- total count (cached, cheap: ~1 read per 1000 docs) ---
+        cached_count = _cache_get("matches_count")
+        if cached_count is not None:
+            total = cached_count
+        else:
+            if not _budget_ok(5):
+                stale = _cache_get_stale("matches_count")
+                total = stale if stale is not None else 0
+            else:
+                try:
+                    def _count(db):
+                        from google.cloud.firestore_v1.aggregation import AggregationQuery
+                        from google.cloud.firestore_v1.base_query import FieldFilter
+                        q = db.collection("matches").where(filter=FieldFilter("is_noise", "==", False))
+                        result = AggregationQuery(q).count(alias="total").get()
+                        return result[0][0].value
+                    total = _fs_call(_count)
+                    _budget_spend(max(1, total // 1000))
+                except (_QuotaExhausted, Exception):
+                    stale = _cache_get_stale("matches_count")
+                    total = stale if stale is not None else 0
+            _cache_put("matches_count", total)
+
+        # --- page data (cached per page) ---
+        page_key = f"matches_p{page}_s{page_size}"
+        cached_page = _cache_get(page_key)
+        if cached_page is not None:
+            return cached_page, total
+
+        offset = (page - 1) * page_size
+        read_cost = offset + page_size
+        if not _budget_ok(read_cost):
+            stale = _cache_get_stale(page_key)
+            return (stale if stale is not None else []), total
+        try:
+            def _page(db):
+                from google.cloud.firestore_v1.base_query import FieldFilter
+                q = (db.collection("matches")
+                     .where(filter=FieldFilter("is_noise", "==", False))
+                     .order_by("analyzed_at", direction="DESCENDING")
+                     .offset(offset)
+                     .limit(page_size))
+                return list(q.stream())
+            docs = _fs_call(_page)
+        except _QuotaExhausted:
+            stale = _cache_get_stale(page_key)
+            return (stale if stale is not None else []), total
+        _budget_spend(offset + len(docs))
+        matches = [_match_from_row(d.to_dict() | {"ad_id": d.id}) for d in docs]
+        _cache_put(page_key, matches)
+        return matches, total
+
+    # Non-Firestore fallback: slice from full list
+    all_m = matches_all()
+    non_noise = [m for m in all_m if not m.get("is_noise")]
+    total = len(non_noise)
+    start = (page - 1) * page_size
+    return non_noise[start:start + page_size], total
+
 
 def matches_all() -> list[dict]:
     cached = _cache_get("matches")

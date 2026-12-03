@@ -86,44 +86,15 @@ def _run_job(cmds: list[list[str]], label: str) -> None:
 _FITS = ("yes", "conditional", "no")
 
 
-_PAGE_SIZE = 24  # a full card renders mechanism/story/all 3 versions -- at 1500+
-                 # pending ads, rendering everyone at once was a 19MB page load
+_PAGE_SIZE = 100
 
 
 def _cards_ctx(fit: str = "", brand: str = "", page: int = 1):
-    clusters, approved, maybe, _, auto = D.review_state()
+    page = max(page, 1)
+    ctx = D.review_state_paged(page, _PAGE_SIZE, fit=fit, brand=brand)
     cat = D.catalogue()
-    clusters.sort(key=lambda c: max(m["_days"] for m in c), reverse=True)
-    cards = [{
-        "lead": max(c, key=lambda x: x["_days"]),
-        "ids": [x["ad_id"] for x in c], "copies": len(c),
-        "root": max(c, key=lambda x: x["_days"]).get("root") or {},
-        "phash": D.ph(max(c, key=lambda x: x["_days"])),
-    } for c in clusters]
-    if brand:
-        b = brand.lower()
-        cards = [cd for cd in cards
-                 if b in (cd["lead"].get("_competitor_file") or "").lower()
-                 or b in (cd["lead"].get("page_name") or "").lower()]
-    fit_counts = {k: 0 for k in _FITS}
-    for cd in cards:
-        f = (cd["root"].get("fits_our_brand") or "").lower()
-        if f in fit_counts:
-            fit_counts[f] += 1
-    fit = fit if fit in _FITS else ""
-    shown = [cd for cd in cards
-             if not fit or (cd["root"].get("fits_our_brand") or "").lower() == fit]
-    n_pages = max(1, -(-len(shown) // _PAGE_SIZE))  # ceil div
-    page = min(max(page, 1), n_pages)
-    page_cards = shown[(page - 1) * _PAGE_SIZE: page * _PAGE_SIZE]
-    return {
-        "cards": page_cards, "auto": auto, "fit": fit, "fit_counts": fit_counts, "brand": brand,
-        "page": page, "n_pages": n_pages, "page_size": _PAGE_SIZE,
-        "n_pending": sum(len(c) for c in clusters), "n_unique": len(cards),
-        "n_shown": len(shown),
-        "n_approved": len(approved), "n_maybe": len(maybe),
-        "root_ids": [r["root_id"] for r in cat["roots"]],
-    }
+    ctx["root_ids"] = [r["root_id"] for r in cat["roots"]]
+    return ctx
 
 
 @app.get("/", response_class=HTMLResponse)

@@ -108,3 +108,59 @@ def review_state():
     maybe = [m for m in real if D.get(m["ad_id"], {}).get("status") == "maybe"]
     clusters = cluster(pending)
     return clusters, approved, maybe, D, auto
+
+
+def review_state_paged(page: int = 1, page_size: int = 100,
+                       fit: str = "", brand: str = ""):
+    """Paginated review — only fetches one page from Firestore.
+    Returns dict with cards, pagination info, and filter counts."""
+    page_matches, total_non_noise = store.matches_page(page, page_size)
+    for m in page_matches:
+        m["_days"] = days_running(m)
+
+    D = dec.load()
+    pending = [m for m in page_matches if m["ad_id"] not in D]
+
+    if brand:
+        b = brand.lower()
+        pending = [m for m in pending
+                   if b in (m.get("_competitor_file") or "").lower()
+                   or b in (m.get("page_name") or "").lower()]
+
+    fit_counts = {"yes": 0, "conditional": 0, "no": 0}
+    for m in pending:
+        f = ((m.get("root") or {}).get("fits_our_brand") or "").lower()
+        if f in fit_counts:
+            fit_counts[f] += 1
+
+    if fit in ("yes", "conditional", "no"):
+        shown = [m for m in pending
+                 if ((m.get("root") or {}).get("fits_our_brand") or "").lower() == fit]
+    else:
+        shown = pending
+
+    cards = [{
+        "lead": m,
+        "ids": [m["ad_id"]],
+        "copies": 1,
+        "root": m.get("root") or {},
+        "phash": ph(m),
+    } for m in shown]
+
+    n_pages = max(1, -(-total_non_noise // page_size))
+
+    return {
+        "cards": cards,
+        "fit": fit,
+        "fit_counts": fit_counts,
+        "brand": brand,
+        "page": page,
+        "n_pages": n_pages,
+        "page_size": page_size,
+        "n_pending": len(pending),
+        "n_unique": len(pending),
+        "n_shown": len(shown),
+        "n_approved": 0,
+        "n_maybe": 0,
+        "auto": 0,
+    }
